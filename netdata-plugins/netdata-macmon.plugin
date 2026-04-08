@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+Netdata external plugin: Apple Silicon monitoring via macmon + powermetrics.
+Charts: temperatures, power, thermal throttle pressure, memory pressure,
+        per-core CPU utilization (E and P).
+"""
+
+import sys
+import re
+import json
+import subprocess
+import time
+import threading
+
+MACMON_PATH = '/opt/homebrew/bin/macmon'
+POWERMETRICS_PATH = '/usr/bin/powermetrics'
+
+THERMAL_LEVELS = {
+    'nominal': 0,
+    'fair': 1,
+    'moderate': 1,
+    'serious': 2,
+    'heavy': 2,
+    'critical': 3,
+    'trapping': 3,
+    'sleeping': 4,
+}
+
+_thermal_pressure = 0
+_mem_pressure = 100   # kern.memorystatus_level: 0-100, higher = more free
+_thermal_lock = threading.Lock()
+
+# Per-core data from powermetrics (updated every ~10s)
+_core_data = {}
+_core_cluster = {}
+_core_lock = threading.Lock()
+
+
+def _thermal_worker():
+    global _thermal_pressure, _mem_pressure
+    while True:
+        try:
+            result = subprocess.run(
+                ['sudo', POWERMETRICS_PATH, '-n', '1', '-i', '500',
+                 '-s', 'thermal,cpu_power'],
+                capture_output=True, text=True, timeout=15
+            )
+            new_core_data = {}
+            new_cluster_map = {}
+            current_cluster = None
+
+            for line in result.stdout.splitlines():
+                if 'Current pressure level:' in line:
+                    level_str = line.split(':', 1)[1].strip().lower()
+                    level = THERMAL_LEVELS.get(level_str, 0)
+                    with _thermal_lock:
+                        _thermal_pressure = level
+
+                if 'E-Cluster' in line:
+                    current_cluster = 'E'
+                elif 'P-Cluster' in line:
+                    current_cluster = 'P'
+
+                m = re.match(r'CPU (\d+) frequency: (\d+) MHz', line)
+                if m and current_cluster:
+                    core_id = int(m.group(1))
+                    new_core_data.setdefault(core_id, {})['freq'] = int(m.group(2))
+                    new_cluster_map[core_id] = current_cluster
+
+                m = re.match(r'CPU (\d+) active residency:\s+([\d.]+)%', line)
+                if m:
+                    core_id = int(m.group(1))
+                    new_core_data.setdefault(core_id, {})['util'] = float(m.group(2))
+
+            with _core_lock:
+                _core_data.update(new_core_data)
+                _core_cluster.update(new_cluster_map)
+        except Exception:
+            pass
+
+        # Memory pressure via sysctl
+        try:
+            mp_result = subprocess.run(
+                ['sysctl', '-n', 'kern.memorystatus_level'],
+                capture_output=True, text=True, timeout=5
+            )
+            level = int(mp_result.stdout.strip())
+            with _thermal_lock:
+                _mem_pressure = level
+        except Exception:
+            pass
+
+        time.sleep(10)
+
+
+def _flush():
+    sys.stdout.flush()
+
+
+def _emit_charts():
+    charts = [
+        # (type_id, name, title, units, family, context, charttype, priority)
+        ("apple_silicon.temperatures", "",
+         "Apple Silicon Temperatures", "Celsius",
+         "Temperature", "apple_silicon.temperatures", "line", 100),
+        ("apple_silicon.power", "",
+         "Apple Silicon Power Consumption", "Watts",
+         "Power", "apple_silicon.power", "line", 110),
+        ("apple_silicon.thermal_pressure", "",
+         "Thermal Throttle Pressure (0=Nominal 1=Moderate 2=Heavy 3=Critical)", "level",
+         "Thermal Pressure", "apple_silicon.thermal_pressure", "line", 120),
+        ("apple_silicon.memory_pressure", "",
+         "System Memory Pressure", "percent free",
+         "Memory Pressure", "apple_silicon.memory_pressure", "line", 125),
+        ("apple_silicon.ecpu", "",
+         "Efficiency CPU Cluster Frequency", "MHz",
+         "Efficiency Cores", "apple_silicon.ecpu", "area", 130),
+        ("apple_silicon.pcpu", "",
+         "Performance CPU Cluster Frequency", "MHz",
+         "Performance Cores", "apple_silicon.pcpu", "area", 140),
+        ("apple_silicon.gpu_freq", "",
+         "GPU Frequency", "MHz",
+         "GPU", "apple_silicon.gpu_freq", "area", 150),
+        ("apple_silicon.gpu_util", "",
+         "GPU Utilization", "percentage",
+         "GPU", "apple_silicon.gpu_util", "area", 151),
+    ]
+
+    for (type_id, name, title, units, family, context, charttype, priority) in charts:
+        print(f"CHART {type_id} '{name}' '{title}' '{units}' '{family}' "
+              f"'{context}' '{charttype}' {priority} 1 '' 'netdata-macmon.py' ''")
+
+        if type_id == "apple_silicon.temperatures":
+            print("DIMENSION cpu_avg 'CPU avg' absolute 1 100")
+            print("DIMENSION gpu_avg 'GPU avg' absolute 1 100")
+        elif type_id == "apple_silicon.power":
+            print("DIMENSION cpu 'CPU' absolute 1 1000")
+            print("DIMENSION gpu 'GPU' absolute 1 1000")
+            print("DIMENSION ane 'ANE' absolute 1 1000")
+            print("DIMENSION ram 'RAM' absolute 1 1000")
+            print("DIMENSION sys_total 'System Total' absolute 1 1000")
+        elif type_id == "apple_silicon.thermal_pressure":
+            print("DIMENSION pressure 'Pressure' absolute 1 1")
+        elif type_id == "apple_silicon.memory_pressure":
+            print("DIMENSION free 'memory free %' absolute 1 1")
+        elif type_id in ("apple_silicon.ecpu", "apple_silicon.pcpu",
+                         "apple_silicon.gpu_freq"):
+            print("DIMENSION frequency 'Frequency' absolute 1 1")
+        elif type_id == "apple_silicon.gpu_util":
+            print("DIMENSION utilization 'Utilization' absolute 1 100")
+
+    _flush()
+
+
+def _emit_core_charts(e_cores, p_cores):
+    """Emit per-core utilization charts once topology is known."""
+    print("CHART apple_silicon.ecpu_cores_util '' "
+          "'Efficiency Core Utilization' 'percentage' "
+          "'Efficiency Cores' 'apple_silicon.ecpu_cores_util' 'line' 131 1 '' "
+          "'netdata-macmon.py' ''")
+    for i, _ in enumerate(e_cores):
+        print(f"DIMENSION e{i} 'E{i}' absolute 1 100")
+    print("DIMENSION eavg 'E-avg' absolute 1 100")
+
+    print("CHART apple_silicon.pcpu_cores_util '' "
+          "'Performance Core Utilization' 'percentage' "
+          "'Performance Cores' 'apple_silicon.pcpu_cores_util' 'line' 141 1 '' "
+          "'netdata-macmon.py' ''")
+    for i, _ in enumerate(p_cores):
+        print(f"DIMENSION p{i} 'P{i}' absolute 1 100")
+    print("DIMENSION pavg 'P-avg' absolute 1 100")
+
+    _flush()
+
+
+def main():
+    _emit_charts()
+
+    t = threading.Thread(target=_thermal_worker, daemon=True)
+    t.start()
+
+    proc = subprocess.Popen(
+        [MACMON_PATH, 'pipe', '-i', '1000'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+
+    core_charts_emitted = False
+
+    for raw_line in proc.stdout:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+
+        try:
+            d = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+
+        temp = d.get('temp', {})
+        cpu_temp = int(temp.get('cpu_temp_avg', 0) * 100)
+        gpu_temp_raw = temp.get("gpu_temp_avg", 0)
+
+        cpu_pwr = int(d.get('cpu_power', 0) * 1000)
+        gpu_pwr = int(d.get('gpu_power', 0) * 1000)
+        ane_pwr = int(d.get('ane_power', 0) * 1000)
+        ram_pwr = int(d.get('ram_power', 0) * 1000)
+        sys_pwr = int(d.get('sys_power', 0) * 1000)
+
+        ecpu = d.get('ecpu_usage', [0, 0])
+        ecpu_freq = int(ecpu[0]) if ecpu else 0
+
+        pcpu = d.get('pcpu_usage', [0, 0])
+        pcpu_freq = int(pcpu[0]) if pcpu else 0
+
+        gpu = d.get('gpu_usage', [0, 0])
+        gpu_freq = int(gpu[0]) if gpu else 0
+        gpu_util = int(gpu[1] * 10000) if len(gpu) > 1 else 0
+
+        with _thermal_lock:
+            thermal = _thermal_pressure
+            mem = _mem_pressure
+
+        with _core_lock:
+            core_snapshot = dict(_core_data)
+            cluster_snapshot = dict(_core_cluster)
+
+        if core_snapshot and cluster_snapshot and not core_charts_emitted:
+            e_cores = sorted([c for c, cl in cluster_snapshot.items() if cl == 'E'])
+            p_cores = sorted([c for c, cl in cluster_snapshot.items() if cl == 'P'])
+            if e_cores and p_cores:
+                _emit_core_charts(e_cores, p_cores)
+                core_charts_emitted = True
+
+        print("BEGIN apple_silicon.temperatures")
+        print(f"SET cpu_avg = {cpu_temp}")
+        if gpu_temp_raw > 0:
+            print(f"SET gpu_avg = {int(gpu_temp_raw * 100)}")
+        print("END")
+
+        print("BEGIN apple_silicon.power")
+        print(f"SET cpu = {cpu_pwr}")
+        print(f"SET gpu = {gpu_pwr}")
+        print(f"SET ane = {ane_pwr}")
+        print(f"SET ram = {ram_pwr}")
+        print(f"SET sys_total = {sys_pwr}")
+        print("END")
+
+        print("BEGIN apple_silicon.thermal_pressure")
+        print(f"SET pressure = {thermal}")
+        print("END")
+
+        print("BEGIN apple_silicon.memory_pressure")
+        print(f"SET free = {mem}")
+        print("END")
+
+        print("BEGIN apple_silicon.ecpu")
+        print(f"SET frequency = {ecpu_freq}")
+        print("END")
+
+        print("BEGIN apple_silicon.pcpu")
+        print(f"SET frequency = {pcpu_freq}")
+        print("END")
+
+        print("BEGIN apple_silicon.gpu_freq")
+        print(f"SET frequency = {gpu_freq}")
+        print("END")
+
+        print("BEGIN apple_silicon.gpu_util")
+        print(f"SET utilization = {gpu_util}")
+        print("END")
+
+        if core_charts_emitted and core_snapshot and cluster_snapshot:
+            e_cores = sorted([c for c, cl in cluster_snapshot.items() if cl == 'E'])
+            p_cores = sorted([c for c, cl in cluster_snapshot.items() if cl == 'P'])
+
+            e_utils = [core_snapshot.get(c, {}).get('util', 0) for c in e_cores]
+            p_utils = [core_snapshot.get(c, {}).get('util', 0) for c in p_cores]
+            e_avg = sum(e_utils) / len(e_utils) if e_utils else 0
+            p_avg = sum(p_utils) / len(p_utils) if p_utils else 0
+
+            print("BEGIN apple_silicon.ecpu_cores_util")
+            for i, u in enumerate(e_utils):
+                print(f"SET e{i} = {int(u * 100)}")
+            print(f"SET eavg = {int(e_avg * 100)}")
+            print("END")
+
+            print("BEGIN apple_silicon.pcpu_cores_util")
+            for i, u in enumerate(p_utils):
+                print(f"SET p{i} = {int(u * 100)}")
+            print(f"SET pavg = {int(p_avg * 100)}")
+            print("END")
+
+        _flush()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""
+Netdata external plugin: PhotonVision pipeline latency monitoring via NT4.
+Uses robotpy-ntcore (pyntcore) which correctly implements the NT4 timestamp
+synchronization handshake. Read-only, zero impact on vision pipeline performance.
+
+Charts:
+  - Pipeline latency (ms) -- one chart per camera
+  - Has target (boolean)  -- single combined chart for all cameras
+  - Pipeline FPS          -- single combined chart (derived from heartbeat delta)
+  - Process memory (RSS)  -- PhotonVision Java process RSS in MiB
+
+Camera charts are held for 5 seconds after NT4 connection to allow all cameras
+to announce themselves, so combined charts are defined with all dimensions at once.
+"""
+
+import sys
+import time
+import re
+import subprocess
+import threading
+
+try:
+    import ntcore
+except ImportError:
+    print("DISABLE", flush=True)
+    sys.exit(0)
+
+HOST = "localhost"
+PORT = 5810
+DISCOVERY_WINDOW = 5  # seconds to wait after connect before emitting camera charts
+
+# Shared PhotonVision process memory (RSS in KB), updated every 10s
+_pv_rss_kb = 0
+_pv_rss_lock = threading.Lock()
+
+
+def _pv_memory_worker():
+    global _pv_rss_kb
+    while True:
+        try:
+            pid_result = subprocess.run(
+                ['lsof', '-i', ':5810', '-sTCP:LISTEN', '-t'],
+                capture_output=True, text=True, timeout=5
+            )
+            pid = pid_result.stdout.strip().split('\n')[0]
+            if pid:
+                ps_result = subprocess.run(
+                    ['ps', '-p', pid, '-o', 'rss='],
+                    capture_output=True, text=True, timeout=5
+                )
+                rss = int(ps_result.stdout.strip())
+                with _pv_rss_lock:
+                    _pv_rss_kb = rss
+        except Exception:
+            pass
+        time.sleep(10)
+
+
+def safe_name(n):
+    return re.sub(r"[^a-z0-9]+", "_", n.lower()).strip("_")
+
+
+def cam_label(name):
+    n = name.lower()
+    if 'left' in n:
+        return 'left cam'
+    if 'right' in n:
+        return 'right cam'
+    if 'arducam' in n or 'ov2311' in n:
+        return 'arducam'
+    return safe_name(name).replace('_', ' ')
+
+
+def emit_status_chart():
+    print("CHART photonvision.status '' 'PhotonVision NT4 Connection' 'boolean' "
+          "'Connection Status' 'photonvision.status' 'line' 100 1 '' "
+          "'netdata-photonvision.plugin' ''")
+    print("DIMENSION connected 'connected' absolute 1 1")
+    sys.stdout.flush()
+
+
+def emit_process_memory_chart():
+    print("CHART photonvision.process_memory '' 'PhotonVision Process Memory (RSS)' 'MiB' "
+          "'Process Memory' 'photonvision.process_memory' 'area' 300 1 '' "
+          "'netdata-photonvision.plugin' ''")
+    print("DIMENSION rss 'RSS' absolute 1 1024")
+    sys.stdout.flush()
+
+
+def emit_latency_chart(cam):
+    safe = safe_name(cam)
+    print(f"CHART photonvision.{safe}_latency '' "
+          f"'PhotonVision {cam} Pipeline Latency' 'milliseconds' "
+          f"'Pipeline Latency' 'photonvision.latency' 'line' 200 1 '' "
+          f"'netdata-photonvision.plugin' ''")
+    print(f"DIMENSION latency '{cam_label(cam)}' absolute 1 1000")
+    sys.stdout.flush()
+
+
+def emit_combined_charts(cams):
+    """Emit combined has-target and FPS charts for all cameras at once."""
+    print("CHART photonvision.cameras_target '' "
+          "'PhotonVision Has Target' 'boolean' "
+          "'Target Detection' 'photonvision.cameras_target' 'line' 201 1 '' "
+          "'netdata-photonvision.plugin' ''")
+    for cam in cams:
+        print(f"DIMENSION {safe_name(cam)} '{cam_label(cam)}' absolute 1 1")
+
+    print("CHART photonvision.cameras_fps '' "
+          "'PhotonVision Pipeline FPS' 'frames/s' "
+          "'Pipeline FPS' 'photonvision.cameras_fps' 'line' 202 1 '' "
+          "'netdata-photonvision.plugin' ''")
+    for cam in cams:
+        print(f"DIMENSION {safe_name(cam)} '{cam_label(cam)}' absolute 1 1")
+
+    sys.stdout.flush()
+
+
+def main():
+    emit_status_chart()
+    emit_process_memory_chart()
+
+    # Start PhotonVision process memory background thread
+    t = threading.Thread(target=_pv_memory_worker, daemon=True)
+    t.start()
+
+    inst = ntcore.NetworkTableInstance.getDefault()
+    inst.startClient4("netdata-photonvision")
+    inst.setServer(HOST, PORT)
+    pv = inst.getTable("photonvision")
+    # MultiSubscriber required so NT4 server sends all /photonvision topic announcements.
+    _sub = ntcore.MultiSubscriber(inst, ["/photonvision"])
+
+    known = {}          # cam -> {"latency", "target", "heartbeat"} subscribers
+    emitted = []        # ordered list of cameras whose charts have been emitted
+    last_heartbeat = {} # cam -> last heartbeat value for FPS calculation
+
+    connected_at = None
+    charts_emitted = False
+
+    while True:
+        time.sleep(1)
+
+        connected = inst.isConnected()
+        print("BEGIN photonvision.status")
+        print(f"SET connected = {1 if connected else 0}")
+        print("END")
+
+        # Process memory (updated every 10s by background thread)
+        with _pv_rss_lock:
+            rss_kb = _pv_rss_kb
+        if rss_kb > 0:
+            print("BEGIN photonvision.process_memory")
+            print(f"SET rss = {rss_kb}")
+            print("END")
+
+        if not connected:
+            connected_at = None
+        else:
+            if connected_at is None:
+                connected_at = time.time()
+
+            # Subscribe to newly visible cameras (accumulate during discovery window)
+            for cam in pv.getSubTables():
+                if cam.startswith('.') or cam in known:
+                    continue
+                ct = pv.getSubTable(cam)
+                known[cam] = {
+                    "latency":   ct.getDoubleTopic("latencyMillis").subscribe(-1.0),
+                    "target":    ct.getBooleanTopic("hasTarget").subscribe(False),
+                    "heartbeat": ct.getIntegerTopic("heartbeat").subscribe(-1),
+                }
+
+            # After discovery window, emit all known cameras at once
+            if not charts_emitted and known and (time.time() - connected_at) >= DISCOVERY_WINDOW:
+                for cam in sorted(known.keys()):
+                    emit_latency_chart(cam)
+                    emitted.append(cam)
+                emit_combined_charts(emitted)
+                charts_emitted = True
+
+            # Handle cameras appearing after the initial window (edge case)
+            if charts_emitted:
+                new_cams = [c for c in sorted(known.keys()) if c not in emitted]
+                for cam in new_cams:
+                    emit_latency_chart(cam)
+                    emitted.append(cam)
+                if new_cams:
+                    emit_combined_charts(emitted)
+
+            # Emit data only after charts are defined
+            if charts_emitted and emitted:
+                for cam in emitted:
+                    subs = known[cam]
+                    safe = safe_name(cam)
+
+                    lat = subs["latency"].get()
+                    if lat >= 0:
+                        print(f"BEGIN photonvision.{safe}_latency")
+                        print(f"SET latency = {int(lat * 1000)}")
+                        print("END")
+
+                print("BEGIN photonvision.cameras_target")
+                for cam in emitted:
+                    tgt = known[cam]["target"].get()
+                    print(f"SET {safe_name(cam)} = {1 if tgt else 0}")
+                print("END")
+
+                print("BEGIN photonvision.cameras_fps")
+                for cam in emitted:
+                    hb = known[cam]["heartbeat"].get()
+                    if hb >= 0:
+                        if cam in last_heartbeat and last_heartbeat[cam] >= 0:
+                            fps = max(0, hb - last_heartbeat[cam])
+                        else:
+                            fps = 0
+                        last_heartbeat[cam] = hb
+                        print(f"SET {safe_name(cam)} = {fps}")
+                print("END")
+
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
